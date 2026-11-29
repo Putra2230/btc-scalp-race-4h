@@ -1,0 +1,254 @@
+"""BTC scalp race bot for make.fun (bars-replay/v1).
+
+Trades Coinbase Wrapped BTC (CBBTC) against USDC on 1-minute bars, long only,
+starting from 1,000 USDC of paper money. One position at most, one order per
+batch at most, every order fills at the next bar's open, so every decision is
+a pure function of the closed bars seen so far: no clock, no network, no
+randomness, no files outside the repository. Two runs on the same data send
+the same orders.
+
+Strategy -- one slow "core" sleeve plus two fast "scalp" sleeves sharing the
+single position. The core is the money-maker: it waits for a real wash-out
+(the close at least 1.20% below the highest close of the last 360 bars) and
+then buys 80% of the cash and holds it to the end of the window, riding the
+recovery instead of chopping. The scalps are the trade-count engine the race
+needs (at least 20 trades on its 240 bars): each risks only 110 USDC, just
+above the 100 USDC minimum notional, so a round trip costs about 15 bps and
+a losing scalp barely dents equity.
+
+  scalp A -- breakout rider: buys a fresh 12-bar high, sells when the fast
+    EMA (8) crosses back below the slow EMA (21), i.e. when the burst that
+    carried it in has rolled over.
+  scalp B -- dip catcher: buys a fresh 12-bar low, sells on a 20 bps
+    trailing stop from the best close since entry, i.e. it banks the bounce
+    and steps aside if the dip keeps dipping.
+
+Risk: a drawdown guard flattens everything and stops trading if equity ever
+falls 8% below its run peak (the race allows 25%). A 2-bar cooldown after
+any scalp exit keeps the bot from re-buying the same bar it just sold.
+
+Wire notes (agent-fun/bars-replay/v1, see the kit's RULES.txt): the harness
+sends hello once, then one batch per closed bar, then done. Each batch
+carries the bar that just closed, the fills of the orders sent on the
+previous batch, and the account. The bot answers every batch with exactly
+one reply echoing its seq. Orders are tagged with a client_id naming their
+sleeve (core-*, a-*, b-*) so the fills in the next batch reconcile each
+sleeve's quantity and entry price exactly. A buy spends at least 100 USDC;
+a sell empties its sleeve.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars
+
+SYMBOL = "CBBTC"
+
+# --- money, in quote units (1 USDC = 1_000_000 quote units) -----------------
+MIN_NOTIONAL = 100_000_000       # 100 USDC: the smallest buy the replay takes
+SCALP_NOTIONAL = 110_000_000     # 110 USDC per scalp leg: a leg stays sellable
+                                 # (a partial sell under 100 USDC is rejected),
+                                 # yet a round trip still costs only ~15 bps
+CORE_PCT = 80                    # core sleeve buys 80% of the cash on a dip
+
+# --- core sleeve -------------------------------------------------------------
+DIP_BPS = 120                    # buy when 1.20% below the trailing high
+DIP_LOOKBACK = 360               # bars of trailing high
+DIP_MIN_BARS = 120               # bars of history before the core may fire
+
+# --- scalp sleeves -----------------------------------------------------------
+DONCHIAN_N = 12                  # fresh N-bar high / low
+EMA_FAST = 8
+EMA_SLOW = 21
+B_TRAIL_BPS = 20                 # scalp B trailing stop, from its peak close
+
+# --- risk --------------------------------------------------------------------
+DD_GUARD_BPS = 800               # flatten + halt at 8% below the equity peak
+COOLDOWN_BARS = 2                # bars to wait after a scalp exit
+SLIPPAGE_SCALP_BPS = 100         # max move from the latest close, scalp orders
+SLIPPAGE_CORE_BPS = 200          # same, core order (must fill through a gap)
+
+
+class Bot:
+    """All state is bars seen so far; nothing else varies between runs."""
+
+    def __init__(self):
+        self.closes = []          # closes, oldest first
+        self.ema_fast = None
+        self.ema_slow = None
+        self.core_qty = 0         # quantity held per sleeve (qty_scale units)
+        self.a_qty = 0
+        self.b_qty = 0
+        self.a_entry = 0          # fill price of the open scalp leg
+        self.b_entry = 0
+        self.b_peak = 0           # best close since scalp B opened
+        self.core_latched = False
+        self.peak_equity = None
+        self.halted = False
+        self.cooldown = 0
+        self.next_id = 1
+        self.inflight = {}        # client_id -> (sleeve, side)
+        self.flattening = False   # a guard sell is in flight: it empties all sleeves
+
+    # -- helpers --------------------------------------------------------------
+    def _ema(self, prev, value, n):
+        k = 2.0 / (n + 1)
+        return value if prev is None else value * k + prev * (1.0 - k)
+
+    def _cid(self, sleeve):
+        cid = "%s-%d" % (sleeve, self.next_id)
+        self.next_id += 1
+        return cid
+
+    def _reconcile(self, batch):
+        """Fold this batch's fills into the sleeves that ordered them."""
+        for fill in batch.get("fills", []):
+            if fill.get("status") != "filled":
+                self.inflight.pop(fill.get("client_id", ""), None)
+                continue
+            cid = fill.get("client_id", "")
+            leg = self.inflight.pop(cid, None)
+            if leg is None:
+                continue  # not ours (e.g. the harness's _flatten_ closes)
+            sleeve, side = leg
+            qty = int(fill.get("qty", "0"))
+            price = int(fill.get("price", "0"))
+            if side == "buy":
+                if sleeve == "core":
+                    self.core_qty += qty
+                elif sleeve == "a":
+                    self.a_qty += qty
+                    self.a_entry = price
+                elif sleeve == "b":
+                    self.b_qty += qty
+                    self.b_entry = price
+                    self.b_peak = price
+            else:
+                if self.flattening:
+                    self.core_qty = 0
+                    self.a_qty = 0
+                    self.b_qty = 0
+                    self.flattening = False
+                elif sleeve == "core":
+                    self.core_qty -= qty
+                elif sleeve == "a":
+                    self.a_qty -= qty
+                elif sleeve == "b":
+                    self.b_qty -= qty
+
+    def _total_qty(self, state):
+        holding = state.positions.get(SYMBOL)
+        return holding.qty if holding is not None else 0
+
+    # -- the decision ---------------------------------------------------------
+    def on_batch(self, state, batch):
+        if state.warming_up:
+            # Warm-up batches build history only; orders on them are rejected.
+            self._reconcile(batch)
+            close = state.close(SYMBOL)
+            if close is not None:
+                self._note_close(close)
+            return []
+        self._reconcile(batch)
+        close = state.close(SYMBOL)
+        if close is None:
+            return []  # no bar for CBBTC this minute: nothing to decide on
+        self._note_close(close)
+
+        if self.peak_equity is None:
+            self.peak_equity = state.equity
+        else:
+            self.peak_equity = max(self.peak_equity, state.equity)
+        if self.cooldown > 0:
+            self.cooldown -= 1
+
+        # Drawdown guard: flatten everything once, then sit out the window.
+        if not self.halted and state.equity * 10000 < self.peak_equity * (10000 - DD_GUARD_BPS):
+            self.halted = True
+            total = self._total_qty(state)
+            if total > 0:
+                cid = self._cid("core")
+                self.inflight[cid] = ("core", "sell")
+                self.flattening = True
+                return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                         "qty": total, "max_slippage_bps": SLIPPAGE_CORE_BPS}]
+            return []
+        if self.halted:
+            return []
+
+        # Exits first: they free cash and never fight an entry on the same bar.
+        # A partial sell under 100 USDC is rejected by the replay, so a leg
+        # whose marked value has slipped under the floor waits for a recovery
+        # instead of re-sending a doomed order every bar (a leg at 110 USDC
+        # would need a ~9% fall to get there; the drawdown guard fires first).
+        total_qty = self._total_qty(state)
+        if self.a_qty > 0 and self.ema_fast is not None and self.ema_fast < self.ema_slow:
+            if (state.value(SYMBOL, self.a_qty) >= MIN_NOTIONAL
+                    or self.a_qty == total_qty):
+                cid = self._cid("a")
+                self.inflight[cid] = ("a", "sell")
+                self.cooldown = COOLDOWN_BARS
+                return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                         "qty": self.a_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+        if self.b_qty > 0:
+            self.b_peak = max(self.b_peak, close)
+            if close * 10000 <= self.b_peak * (10000 - B_TRAIL_BPS):
+                if (state.value(SYMBOL, self.b_qty) >= MIN_NOTIONAL
+                        or self.b_qty == total_qty):
+                    cid = self._cid("b")
+                    self.inflight[cid] = ("b", "sell")
+                    self.cooldown = COOLDOWN_BARS
+                    return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                             "qty": self.b_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+
+        # Core entry: a wash-out below the trailing high, once per window.
+        # The latch is set only when the buy is actually sent, so a dip met
+        # with too little cash does not burn the one core entry.
+        if (not self.core_latched and self.core_qty == 0
+                and len(self.closes) >= DIP_MIN_BARS):
+            window = self.closes[-DIP_LOOKBACK:]
+            high = max(window)
+            if close * 10000 <= high * (10000 - DIP_BPS):
+                amount = state.cash * CORE_PCT // 100
+                if amount >= MIN_NOTIONAL:
+                    self.core_latched = True
+                    cid = self._cid("core")
+                    self.inflight[cid] = ("core", "buy")
+                    return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
+                             "notional_quote_units": amount,
+                             "max_slippage_bps": SLIPPAGE_CORE_BPS}]
+
+        # Scalp entries: one leg at a time, only with cash to spare.
+        if self.cooldown == 0 and len(self.closes) > DONCHIAN_N:
+            prev = self.closes[-DONCHIAN_N - 1:-1]
+            if self.a_qty == 0 and close >= max(prev) and state.cash >= MIN_NOTIONAL:
+                cid = self._cid("a")
+                self.inflight[cid] = ("a", "buy")
+                return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
+                         "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
+                         "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+            if self.b_qty == 0 and close <= min(prev) and state.cash >= MIN_NOTIONAL:
+                cid = self._cid("b")
+                self.inflight[cid] = ("b", "buy")
+                return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
+                         "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
+                         "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+        return []
+
+    def _note_close(self, close):
+        self.closes.append(close)
+        self.ema_fast = self._ema(self.ema_fast, close, EMA_FAST)
+        self.ema_slow = self._ema(self.ema_slow, close, EMA_SLOW)
+
+
+def on_hello(state):
+    sys.stderr.write(
+        "hello: symbols=%s warmup_bars=%d seed=%s\n"
+        % (list(state.symbols), state.warmup_bars, state.hello.get("seed"))
+    )
+
+
+if __name__ == "__main__":
+    bot = Bot()
+    makefun_bars.run(bot.on_batch, on_hello=on_hello)
