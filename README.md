@@ -24,21 +24,23 @@ splits the job in two:
   least **2.00% below the highest close of the last 360 bars**. Then it buys
   **85% of the cash** and rides the recovery with an **80 bps trailing stop**
   that banks the gain instead of giving it back at the end of the window.
+  The first trail hit banks only half the core; the rest rides on with the
+  same trail from the (rising) peak, so a V-shaped recovery pays twice.
   One entry per window at most.
 - **Scalps (the trade-count engine)** — the race needs at least 20 trades
   on its 240 bars, so two small legs of **$110** each keep the count up
   while a losing leg barely dents equity:
   - **Scalp A, confirmed-breakout rider** — buys only when the close beats
-    the previous 8-bar high by at least **8 bps** (a real breakout, not a
+    the previous 9-bar high by at least **8 bps** (a real breakout, not a
     marginal tick) and only while the fast EMA (5) is above the slow EMA
-    (13). Sells on a 25 bps take profit, or when the fast EMA crosses back
+    (13). Sells on a 40 bps take profit, or when the fast EMA crosses back
     below the slow EMA. The confirmation filter is what keeps this sleeve
     near breakeven: unfiltered fresh highs bleed ~$5-7 per 1,440-bar window.
-  - **Scalp B, dip catcher with a real stop** — buys a fresh 8-bar low,
+  - **Scalp B, dip catcher with a real stop** — buys a fresh 9-bar low,
     sells on a 25 bps take profit or a 75 bps stop loss, and never holds a
-    leg longer than 240 bars (a cap that frees a leg stuck in a sideways
-    market so it can re-enter and keep the trade count; 240 beats 120 on
-    every window because fewer legs are cut at a loss).
+    leg longer than 120 bars (a cap that frees a leg stuck in a sideways
+    market so it can re-enter and keep the trade count; 120 beats 240 here
+    because faster turnover lifts the quiet blocks' trade count).
 - **Risk** — if equity ever falls 8% below its run peak, the bot flattens
   everything and stops trading (the race allows 25%). A 2-bar cooldown
   after any scalp exit keeps it from re-buying the bar it just sold.
@@ -62,14 +64,44 @@ Grade locally against the dev window (from the unpacked kit):
 node cli/makefun.mjs grade-local --kit <kit-dir> --bot . --driver process --worktree
 ```
 
-## Local grade (dev window, 1,440 bars) — v3
+## Local grade (dev window, 1,440 bars) — v4
+
+**Net PnL +$10.37 USDC, 69 trades, 0 rejected, max drawdown 0.81%**
+(official grade-local, 2 executions, byte-for-byte). Cross-window check on
+two other 1,440-bar dev windows: 24h **+$13.80** (74 trades, grade-local),
+24h-1117 **+$5.16** (80 trades, local replay driver validated
+order-for-order against grade-local — the 1117 kit's process driver cannot
+run Python bots here and there is no Docker). Dev gate (PnL > 0) passes;
+race guardrails (≥20 trades, drawdown ≤ 25%) met on the full dev windows.
+
+v4 changes from v3: a two-stage core exit (the first trailing-stop hit
+banks only half the core; the rest rides the recovery with the same trail
+from the rising peak), A_TP_BPS 25 -> 40, B_MAX_HOLD 240 -> 120, and
+DONCHIAN_N 8 -> 9, chosen from a sweep of ~80 configs against a local
+replay driver validated against grade-local (the simulator reproduced
+v3's grade-local numbers exactly on all three windows before any v4
+config was trusted). The sweep also rejected a looser A filter
+(A_MIN_BREAK 6 lifts the pass rate to 0.222 but drops min PnL to $3.49)
+and a wider core trail (120 bps lifts EV to $2.16 but drops min PnL to
+$1.74).
+
+Honest caveat — the guardrail trade-off is NOT fully resolved: the race
+needs ≥ 20 trades on its 240 bars, and v4's blocks are min 6 trades with
+3 of 18 dev blocks ≥ 20 (v3: min 4, 3 of 18), so the pass rate is unchanged
+at 0.17. v4's expected race value is better (EV +$1.94/block vs +$1.81,
+mean PnL of passing blocks +$11.67 vs +$10.83) and its worst window is
+higher (+$5.16 vs +$4.80), but a quiet race window can still fail the
+guardrail. v4 beats v3 on PnL in every window, on EV, and on min
+trade/block, and ties on pass rate — a real improvement on 4 of 5
+metrics, not a domination.
+
+## Local grade — v3 (superseded)
 
 **Net PnL +$8.58 USDC, 57 trades, 0 rejected, max drawdown 0.87%**
 (official grade-local, 2 executions, byte-for-byte). Cross-window check on
 two other 1,440-bar dev windows: 24h **+$8.27** (63 trades, grade-local),
 24h-1117 **+$4.80** (77 trades, local replay driver validated
-order-for-order against grade-local — the 1117 kit's process driver cannot
-run Python bots here and there is no Docker). Dev gate (PnL > 0) passes;
+order-for-order against grade-local). Dev gate (PnL > 0) passes;
 race guardrails (≥20 trades, drawdown ≤ 25%) met on the full dev windows.
 
 v3 changes exactly two constants from v2: DONCHIAN_N 12 -> 8 and
@@ -79,14 +111,6 @@ grade-local. The sweep also rejected two ideas: a core re-arm (the second
 dip on the 24h window is a falling knife, 24h PnL +$6.94 -> -$0.28) and
 looser A filters (A_MIN_BREAK_BPS 0/2/4 adds 30-50 trades per window but
 costs $2-5 on the 24h windows).
-
-Honest caveat — the guardrail trade-off is NOT resolved: the race needs
-≥ 20 trades on its 240 bars, and v3's blocks are min 4 trades with 3 of 18
-dev blocks ≥ 20 (v2: min 6, 2 of 18). v3's expected race value is better
-(pass rate 0.17 vs 0.11, mean PnL of passing blocks +$10.83 vs +$9.98),
-but a quiet race window can still fail the guardrail. No config in the
-812-config sweep beat v2 on both PnL and every guardrail statistic at
-once; v3 is the best trade-off found, not a domination.
 
 ## Local grade — v2 (superseded)
 

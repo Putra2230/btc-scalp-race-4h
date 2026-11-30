@@ -1,4 +1,4 @@
-"""BTC scalp race bot for make.fun (bars-replay/v1) -- v3.
+"""BTC scalp race bot for make.fun (bars-replay/v1) -- v4.
 
 Trades Coinbase Wrapped BTC (CBBTC) against USDC on 1-minute bars, long only,
 starting from 1,000 USDC of paper money. One position at most, one order per
@@ -11,47 +11,51 @@ Strategy -- one slow "core" sleeve plus two fast "scalp" sleeves sharing the
 single position. The core is the money-maker: it waits for a real wash-out
 (the close at least 2.00% below the highest close of the last 360 bars) and
 then buys 85% of the cash, riding the recovery with an 80 bps trailing stop
-that banks the gain instead of giving it back at the end of the window. The
+that banks the gain instead of giving it back at the end of the window; the
+first trail hit banks only half the core, the rest rides on with the same
+trail from the (rising) peak, so a V-shaped recovery pays twice. The
 scalps are the trade-count engine the race needs (at least 20 trades on its
 240 bars): each risks only 110 USDC, just above the 100 USDC minimum
 notional, so a round trip costs about 12 bps.
 
   scalp A -- confirmed-breakout rider: buys only when the close beats the
-    previous 8-bar high by at least 8 bps (a real breakout, not a marginal
+    previous 9-bar high by at least 8 bps (a real breakout, not a marginal
     tick) and only while the fast EMA (5) is above the slow EMA (13). It
-    sells on a 25 bps take profit, or when the fast EMA crosses back below
+    sells on a 40 bps take profit, or when the fast EMA crosses back below
     the slow EMA. The confirmation filter is what keeps this sleeve near
     breakeven: unfiltered fresh highs bleed ~$5-7 per 1,440-bar window.
-  scalp B -- dip catcher with a real stop: buys a fresh 8-bar low, sells on
+  scalp B -- dip catcher with a real stop: buys a fresh 9-bar low, sells on
     a 25 bps take profit or a 75 bps stop loss, and never holds a leg longer
-    than 240 bars (a cap that frees a leg stuck in a sideways market so it
-    can re-enter and keep the trade count; 240 beats 120 on every window
-    because fewer legs are cut at a loss).
+    than 120 bars (a cap that frees a leg stuck in a sideways market so it
+    can re-enter and keep the trade count; 120 beats 240 here because
+    faster turnover lifts the quiet blocks' trade count).
 
 Risk: a drawdown guard flattens everything and stops trading if equity ever
 falls 8% below its run peak (the race allows 25%). A 2-bar cooldown after
 any scalp exit keeps the bot from re-buying the same bar it just sold.
 
-v3 vs v2 (verified on three 1,440-bar dev windows with the official
-grade-local replay, 2 executions, byte-for-byte): 4h +$8.58 (v2 +$8.14),
-24h +$8.27 (v2 +$6.94), 24h-1117 +$4.80 (v2 +$4.73), 0 rejected, max
-drawdown <= 1.09%, 57/63/77 trades. The only changes from v2 are
-DONCHIAN_N 12 -> 8 and B_MAX_HOLD 120 -> 240, chosen from a sweep of 812
-configs (300 random + 512 focused grid) run against a local replay driver
-validated order-for-order against grade-local. The sweep also rejected two
-ideas: a core re-arm (the second dip on the 24h window is a falling knife,
-24h PnL +$6.94 -> -$0.28) and looser A filters (A_MIN_BREAK_BPS 0/2/4 adds
-30-50 trades per window but costs $2-5 on the 24h windows).
+v4 vs v3 (verified on three 1,440-bar dev windows with the official
+grade-local replay, 2 executions, byte-for-byte, on the 4h and 24h
+windows; 24h-1117 via the local replay driver validated order-for-order
+against grade-local): 4h +$10.37 (v3 +$8.58), 24h +$13.80 (v3 +$8.27),
+24h-1117 +$5.16 (v3 +$4.80), 0 rejected, max drawdown <= 1.11%,
+69/74/80 trades. The changes from v3 are a two-stage core exit (the
+first trailing-stop hit banks only half the core; the rest rides the
+recovery with the same trail from the rising peak), A_TP_BPS 25 -> 40,
+B_MAX_HOLD 240 -> 120, and DONCHIAN_N 8 -> 9, chosen from a sweep of
+~80 configs against a local replay driver validated order-for-order
+against grade-local (the simulator reproduced v3's grade-local numbers
+exactly on all three windows before any v4 config was trusted).
 
-Honest caveat -- the guardrail trade-off is NOT resolved: the race needs
->= 20 trades on its 240 bars, and v3's blocks are min 4 trades with 3 of
-18 blocks >= 20 (v2: min 6, 2 of 18). v3's expected race value is better
-(pass rate 0.17 vs 0.11, mean PnL of passing blocks +$10.83 vs +$9.98,
-EV +$1.81/block vs +$1.11/block) because its passing blocks are the big
-recovery blocks, but a quiet race window can still fail the guardrail.
-No config in the 812-config sweep beat v2 on both PnL and every guardrail
-statistic at once; v3 is the best trade-off found, not a domination.
-See the README for the full sweep log.
+Honest caveat -- the guardrail trade-off is NOT fully resolved: the race
+needs >= 20 trades on its 240 bars, and v4's blocks are min 6 trades
+with 3 of 18 blocks >= 20 (v3: min 4, 3 of 18), so the pass rate is
+unchanged at 0.17. v4's expected race value is better (EV +$1.94/block
+vs +$1.81/block, mean PnL of passing blocks +$11.67 vs +$10.83) and its
+worst window is higher (+$5.16 vs +$4.80), but a quiet race window can
+still fail the guardrail. v4 beats v3 on PnL in every window, on EV,
+and on min trade/block, and ties on pass rate -- a real improvement on
+4 of 5 metrics, not a domination. See the README for the full sweep log.
 
 Wire notes (agent-fun/bars-replay/v1, see the kit's RULES.txt): the harness
 sends hello once, then one batch per closed bar, then done. Each batch
@@ -86,16 +90,16 @@ CORE_TRAIL_BPS = 80              # trailing stop on the core, from its peak
                                  # close after entry (banks the recovery)
 
 # --- scalp sleeves -----------------------------------------------------------
-DONCHIAN_N = 8                   # fresh N-bar high / low (v3: 8, was 12)
+DONCHIAN_N = 9                   # fresh N-bar high / low (v4: 9, was 8)
 EMA_FAST = 5
 EMA_SLOW = 13
-A_TP_BPS = 25                    # take profit from the A entry fill
+A_TP_BPS = 40                    # take profit from the A entry fill (v4: 40, was 25)
 A_MIN_BREAK_BPS = 8              # A enters only when the close beats the
                                  # previous N-bar high by this many bps
 B_TP_BPS = 25                    # take profit from the B entry fill
 B_SL_BPS = 75                    # stop loss from the B entry fill
-B_MAX_HOLD = 240                 # max bars to hold a B leg (v3: 240, was
-                                 # 120 -- fewer legs cut at a loss)
+B_MAX_HOLD = 120                 # max bars to hold a B leg (v4: 120, was 240
+                                 # -- faster B turnover lifts quiet blocks)
 # --- risk --------------------------------------------------------------------
 DD_GUARD_BPS = 800               # flatten + halt at 8% below the equity peak
 COOLDOWN_BARS = 2                # bars to wait after a scalp exit
@@ -119,6 +123,7 @@ class Bot:
         self.b_hold = 0           # bars the open B leg has been held
         self.core_peak = 0        # best close since the core opened
         self.core_latched = False
+        self.core_half_sold = False
         self.peak_equity = None
         self.halted = False
         self.cooldown = 0
@@ -253,10 +258,17 @@ class Bot:
                          "qty": self.b_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
         if (self.core_qty > 0
                 and close * 10000 <= self.core_peak * (10000 - CORE_TRAIL_BPS)):
-            # Core trailing stop: bank the recovery, then sit out (the core
-            # never re-enters; the latch stays set).
+            # Core trailing stop, two stages (v4): the first hit banks half
+            # the position; the rest rides the recovery with the same trail
+            # from the (rising) peak, so a V-shaped recovery pays twice.
+            # The core never re-enters; the latch stays set.
             cid = self._cid("core")
             self.inflight[cid] = ("core", "sell")
+            if not self.core_half_sold:
+                self.core_half_sold = True
+                return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                         "qty": self.core_qty // 2,
+                         "max_slippage_bps": SLIPPAGE_CORE_BPS}]
             return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
                      "qty": self.core_qty, "max_slippage_bps": SLIPPAGE_CORE_BPS}]
 
