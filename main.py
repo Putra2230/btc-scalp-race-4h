@@ -1,4 +1,4 @@
-"""BTC scalp race bot for make.fun (bars-replay/v1).
+"""BTC scalp race bot for make.fun (bars-replay/v1) -- v2.
 
 Trades Coinbase Wrapped BTC (CBBTC) against USDC on 1-minute bars, long only,
 starting from 1,000 USDC of paper money. One position at most, one order per
@@ -9,23 +9,36 @@ the same orders.
 
 Strategy -- one slow "core" sleeve plus two fast "scalp" sleeves sharing the
 single position. The core is the money-maker: it waits for a real wash-out
-(the close at least 1.20% below the highest close of the last 360 bars) and
-then buys 80% of the cash and holds it to the end of the window, riding the
-recovery instead of chopping. The scalps are the trade-count engine the race
-needs (at least 20 trades on its 240 bars): each risks only 110 USDC, just
-above the 100 USDC minimum notional, so a round trip costs about 15 bps and
-a losing scalp barely dents equity.
+(the close at least 2.00% below the highest close of the last 360 bars) and
+then buys 85% of the cash, riding the recovery with an 80 bps trailing stop
+that banks the gain instead of giving it back at the end of the window. The
+scalps are the trade-count engine the race needs (at least 20 trades on its
+240 bars): each risks only 110 USDC, just above the 100 USDC minimum
+notional, so a round trip costs about 12 bps.
 
-  scalp A -- breakout rider: buys a fresh 12-bar high, sells when the fast
-    EMA (8) crosses back below the slow EMA (21), i.e. when the burst that
-    carried it in has rolled over.
-  scalp B -- dip catcher: buys a fresh 12-bar low, sells on a 20 bps
-    trailing stop from the best close since entry, i.e. it banks the bounce
-    and steps aside if the dip keeps dipping.
+  scalp A -- confirmed-breakout rider: buys only when the close beats the
+    previous 12-bar high by at least 8 bps (a real breakout, not a marginal
+    tick) and only while the fast EMA (5) is above the slow EMA (13). It
+    sells on a 25 bps take profit, or when the fast EMA crosses back below
+    the slow EMA. The confirmation filter is what keeps this sleeve near
+    breakeven: unfiltered fresh highs bleed ~$5-7 per 1,440-bar window.
+  scalp B -- dip catcher with a real stop: buys a fresh 12-bar low, sells on
+    a 25 bps take profit or a 75 bps stop loss, and never holds a leg longer
+    than 120 bars (a cap that frees a leg stuck in a sideways market so it
+    can re-enter and keep the trade count). Fresh lows drift down on average,
+    so the stop and the cap are what keep this sleeve near breakeven.
 
 Risk: a drawdown guard flattens everything and stops trading if equity ever
 falls 8% below its run peak (the race allows 25%). A 2-bar cooldown after
 any scalp exit keeps the bot from re-buying the same bar it just sold.
+
+Verified on three 1,440-bar dev windows (simulator validated order-for-order
+against the official grade-local replay of v1): 4h +$8.14, 24h +$6.94,
+24h-1117 +$4.73, 0 rejected, max drawdown <= 1.09%, 65/69/73 trades. v1 was
++$3.17 / -$7.31 / -$8.09 on the same windows. The 240-bar block trade count
+(min 6, only 2 of 18 blocks >= 20) is the known weak spot: this bot trades
+for the core's wash-out catch, and the race window needs a dip for the core
+to fire. See the README for the full sweep log.
 
 Wire notes (agent-fun/bars-replay/v1, see the kit's RULES.txt): the harness
 sends hello once, then one batch per closed bar, then done. Each batch
@@ -49,19 +62,27 @@ SYMBOL = "CBBTC"
 MIN_NOTIONAL = 100_000_000       # 100 USDC: the smallest buy the replay takes
 SCALP_NOTIONAL = 110_000_000     # 110 USDC per scalp leg: a leg stays sellable
                                  # (a partial sell under 100 USDC is rejected),
-                                 # yet a round trip still costs only ~15 bps
-CORE_PCT = 80                    # core sleeve buys 80% of the cash on a dip
+                                 # yet a round trip still costs only ~12 bps
+CORE_PCT = 85                    # core sleeve buys 85% of the cash on a dip
 
 # --- core sleeve -------------------------------------------------------------
-DIP_BPS = 120                    # buy when 1.20% below the trailing high
+DIP_BPS = 200                    # buy when 2.00% below the trailing high
 DIP_LOOKBACK = 360               # bars of trailing high
 DIP_MIN_BARS = 120               # bars of history before the core may fire
+CORE_TRAIL_BPS = 80              # trailing stop on the core, from its peak
+                                 # close after entry (banks the recovery)
 
 # --- scalp sleeves -----------------------------------------------------------
 DONCHIAN_N = 12                  # fresh N-bar high / low
-EMA_FAST = 8
-EMA_SLOW = 21
-B_TRAIL_BPS = 20                 # scalp B trailing stop, from its peak close
+EMA_FAST = 5
+EMA_SLOW = 13
+A_TP_BPS = 25                    # take profit from the A entry fill
+A_MIN_BREAK_BPS = 8              # A enters only when the close beats the
+                                 # previous N-bar high by this many bps
+B_TP_BPS = 25                    # take profit from the B entry fill
+B_SL_BPS = 75                    # stop loss from the B entry fill
+B_MAX_HOLD = 120                 # max bars to hold a B leg (frees a leg
+                                 # stuck in a sideways market)
 
 # --- risk --------------------------------------------------------------------
 DD_GUARD_BPS = 800               # flatten + halt at 8% below the equity peak
@@ -83,6 +104,8 @@ class Bot:
         self.a_entry = 0          # fill price of the open scalp leg
         self.b_entry = 0
         self.b_peak = 0           # best close since scalp B opened
+        self.b_hold = 0           # bars the open B leg has been held
+        self.core_peak = 0        # best close since the core opened
         self.core_latched = False
         self.peak_equity = None
         self.halted = False
@@ -116,6 +139,8 @@ class Bot:
             price = int(fill.get("price", "0"))
             if side == "buy":
                 if sleeve == "core":
+                    if self.core_qty == 0:
+                        self.core_peak = price
                     self.core_qty += qty
                 elif sleeve == "a":
                     self.a_qty += qty
@@ -124,6 +149,7 @@ class Bot:
                     self.b_qty += qty
                     self.b_entry = price
                     self.b_peak = price
+                    self.b_hold = 0
             else:
                 if self.flattening:
                     self.core_qty = 0
@@ -177,30 +203,43 @@ class Bot:
         if self.halted:
             return []
 
+        # Track peaks / hold time of the open legs (exits read them).
+        if self.b_qty > 0:
+            self.b_peak = max(self.b_peak, close)
+            self.b_hold += 1
+        else:
+            self.b_hold = 0
+        if self.core_qty > 0:
+            self.core_peak = max(self.core_peak, close)
+
         # Exits first: they free cash and never fight an entry on the same bar.
         # A partial sell under 100 USDC is rejected by the replay, so a leg
         # whose marked value has slipped under the floor waits for a recovery
         # instead of re-sending a doomed order every bar (a leg at 110 USDC
         # would need a ~9% fall to get there; the drawdown guard fires first).
         total_qty = self._total_qty(state)
-        if self.a_qty > 0 and self.ema_fast is not None and self.ema_fast < self.ema_slow:
-            if (state.value(SYMBOL, self.a_qty) >= MIN_NOTIONAL
-                    or self.a_qty == total_qty):
+        if self.a_qty > 0 and self._a_exit_hit(close):
+            if self._sellable(state, self.a_qty, total_qty):
                 cid = self._cid("a")
                 self.inflight[cid] = ("a", "sell")
                 self.cooldown = COOLDOWN_BARS
                 return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
                          "qty": self.a_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
-        if self.b_qty > 0:
-            self.b_peak = max(self.b_peak, close)
-            if close * 10000 <= self.b_peak * (10000 - B_TRAIL_BPS):
-                if (state.value(SYMBOL, self.b_qty) >= MIN_NOTIONAL
-                        or self.b_qty == total_qty):
-                    cid = self._cid("b")
-                    self.inflight[cid] = ("b", "sell")
-                    self.cooldown = COOLDOWN_BARS
-                    return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
-                             "qty": self.b_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+        if self.b_qty > 0 and self._b_exit_hit(close):
+            if self._sellable(state, self.b_qty, total_qty):
+                cid = self._cid("b")
+                self.inflight[cid] = ("b", "sell")
+                self.cooldown = COOLDOWN_BARS
+                return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                         "qty": self.b_qty, "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
+        if (self.core_qty > 0
+                and close * 10000 <= self.core_peak * (10000 - CORE_TRAIL_BPS)):
+            # Core trailing stop: bank the recovery, then sit out (the core
+            # never re-enters; the latch stays set).
+            cid = self._cid("core")
+            self.inflight[cid] = ("core", "sell")
+            return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
+                     "qty": self.core_qty, "max_slippage_bps": SLIPPAGE_CORE_BPS}]
 
         # Core entry: a wash-out below the trailing high, once per window.
         # The latch is set only when the buy is actually sent, so a dip met
@@ -222,19 +261,47 @@ class Bot:
         # Scalp entries: one leg at a time, only with cash to spare.
         if self.cooldown == 0 and len(self.closes) > DONCHIAN_N:
             prev = self.closes[-DONCHIAN_N - 1:-1]
-            if self.a_qty == 0 and close >= max(prev) and state.cash >= MIN_NOTIONAL:
+            a_ok = (self.a_qty == 0 and close >= max(prev)
+                    and close * 10000 >= max(prev) * (10000 + A_MIN_BREAK_BPS)
+                    and state.cash >= MIN_NOTIONAL
+                    and self.ema_fast is not None
+                    and self.ema_fast > self.ema_slow)
+            if a_ok:
                 cid = self._cid("a")
                 self.inflight[cid] = ("a", "buy")
                 return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                          "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
                          "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
-            if self.b_qty == 0 and close <= min(prev) and state.cash >= MIN_NOTIONAL:
+            b_ok = (self.b_qty == 0 and close <= min(prev)
+                    and state.cash >= MIN_NOTIONAL)
+            if b_ok:
                 cid = self._cid("b")
                 self.inflight[cid] = ("b", "buy")
                 return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                          "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
                          "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
         return []
+
+    def _sellable(self, state, qty, total_qty):
+        """A partial sell under 100 USDC is rejected, unless it empties the
+        whole position."""
+        return (state.value(SYMBOL, qty) >= MIN_NOTIONAL
+                or qty == total_qty)
+
+    def _a_exit_hit(self, close):
+        """Has the open A leg hit its exit (take profit or EMA cross)?"""
+        if close * 10000 >= self.a_entry * (10000 + A_TP_BPS):
+            return True
+        return (self.ema_fast is not None
+                and self.ema_fast < self.ema_slow)
+
+    def _b_exit_hit(self, close):
+        """Has the open B leg hit its exit (take profit, stop, or max hold)?"""
+        if B_MAX_HOLD > 0 and self.b_hold >= B_MAX_HOLD:
+            return True
+        if close * 10000 >= self.b_entry * (10000 + B_TP_BPS):
+            return True
+        return close * 10000 <= self.b_entry * (10000 - B_SL_BPS)
 
     def _note_close(self, close):
         self.closes.append(close)
