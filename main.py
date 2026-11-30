@@ -1,4 +1,4 @@
-"""BTC scalp race bot for make.fun (bars-replay/v1) -- v2.
+"""BTC scalp race bot for make.fun (bars-replay/v1) -- v3.
 
 Trades Coinbase Wrapped BTC (CBBTC) against USDC on 1-minute bars, long only,
 starting from 1,000 USDC of paper money. One position at most, one order per
@@ -17,28 +17,41 @@ scalps are the trade-count engine the race needs (at least 20 trades on its
 notional, so a round trip costs about 12 bps.
 
   scalp A -- confirmed-breakout rider: buys only when the close beats the
-    previous 12-bar high by at least 8 bps (a real breakout, not a marginal
+    previous 8-bar high by at least 8 bps (a real breakout, not a marginal
     tick) and only while the fast EMA (5) is above the slow EMA (13). It
     sells on a 25 bps take profit, or when the fast EMA crosses back below
     the slow EMA. The confirmation filter is what keeps this sleeve near
     breakeven: unfiltered fresh highs bleed ~$5-7 per 1,440-bar window.
-  scalp B -- dip catcher with a real stop: buys a fresh 12-bar low, sells on
+  scalp B -- dip catcher with a real stop: buys a fresh 8-bar low, sells on
     a 25 bps take profit or a 75 bps stop loss, and never holds a leg longer
-    than 120 bars (a cap that frees a leg stuck in a sideways market so it
-    can re-enter and keep the trade count). Fresh lows drift down on average,
-    so the stop and the cap are what keep this sleeve near breakeven.
+    than 240 bars (a cap that frees a leg stuck in a sideways market so it
+    can re-enter and keep the trade count; 240 beats 120 on every window
+    because fewer legs are cut at a loss).
 
 Risk: a drawdown guard flattens everything and stops trading if equity ever
 falls 8% below its run peak (the race allows 25%). A 2-bar cooldown after
 any scalp exit keeps the bot from re-buying the same bar it just sold.
 
-Verified on three 1,440-bar dev windows (simulator validated order-for-order
-against the official grade-local replay of v1): 4h +$8.14, 24h +$6.94,
-24h-1117 +$4.73, 0 rejected, max drawdown <= 1.09%, 65/69/73 trades. v1 was
-+$3.17 / -$7.31 / -$8.09 on the same windows. The 240-bar block trade count
-(min 6, only 2 of 18 blocks >= 20) is the known weak spot: this bot trades
-for the core's wash-out catch, and the race window needs a dip for the core
-to fire. See the README for the full sweep log.
+v3 vs v2 (verified on three 1,440-bar dev windows with the official
+grade-local replay, 2 executions, byte-for-byte): 4h +$8.58 (v2 +$8.14),
+24h +$8.27 (v2 +$6.94), 24h-1117 +$4.80 (v2 +$4.73), 0 rejected, max
+drawdown <= 1.09%, 57/63/77 trades. The only changes from v2 are
+DONCHIAN_N 12 -> 8 and B_MAX_HOLD 120 -> 240, chosen from a sweep of 812
+configs (300 random + 512 focused grid) run against a local replay driver
+validated order-for-order against grade-local. The sweep also rejected two
+ideas: a core re-arm (the second dip on the 24h window is a falling knife,
+24h PnL +$6.94 -> -$0.28) and looser A filters (A_MIN_BREAK_BPS 0/2/4 adds
+30-50 trades per window but costs $2-5 on the 24h windows).
+
+Honest caveat -- the guardrail trade-off is NOT resolved: the race needs
+>= 20 trades on its 240 bars, and v3's blocks are min 4 trades with 3 of
+18 blocks >= 20 (v2: min 6, 2 of 18). v3's expected race value is better
+(pass rate 0.17 vs 0.11, mean PnL of passing blocks +$10.83 vs +$9.98,
+EV +$1.81/block vs +$1.11/block) because its passing blocks are the big
+recovery blocks, but a quiet race window can still fail the guardrail.
+No config in the 812-config sweep beat v2 on both PnL and every guardrail
+statistic at once; v3 is the best trade-off found, not a domination.
+See the README for the full sweep log.
 
 Wire notes (agent-fun/bars-replay/v1, see the kit's RULES.txt): the harness
 sends hello once, then one batch per closed bar, then done. Each batch
@@ -73,7 +86,7 @@ CORE_TRAIL_BPS = 80              # trailing stop on the core, from its peak
                                  # close after entry (banks the recovery)
 
 # --- scalp sleeves -----------------------------------------------------------
-DONCHIAN_N = 12                  # fresh N-bar high / low
+DONCHIAN_N = 8                   # fresh N-bar high / low (v3: 8, was 12)
 EMA_FAST = 5
 EMA_SLOW = 13
 A_TP_BPS = 25                    # take profit from the A entry fill
@@ -81,9 +94,8 @@ A_MIN_BREAK_BPS = 8              # A enters only when the close beats the
                                  # previous N-bar high by this many bps
 B_TP_BPS = 25                    # take profit from the B entry fill
 B_SL_BPS = 75                    # stop loss from the B entry fill
-B_MAX_HOLD = 120                 # max bars to hold a B leg (frees a leg
-                                 # stuck in a sideways market)
-
+B_MAX_HOLD = 240                 # max bars to hold a B leg (v3: 240, was
+                                 # 120 -- fewer legs cut at a loss)
 # --- risk --------------------------------------------------------------------
 DD_GUARD_BPS = 800               # flatten + halt at 8% below the equity peak
 COOLDOWN_BARS = 2                # bars to wait after a scalp exit
@@ -113,6 +125,9 @@ class Bot:
         self.next_id = 1
         self.inflight = {}        # client_id -> (sleeve, side)
         self.flattening = False   # a guard sell is in flight: it empties all sleeves
+        self.pending_buy = 0      # notional of a buy sent but not yet
+                                  # filled/reported (normally 0: the protocol
+                                  # reports fills on the next batch)
 
     # -- helpers --------------------------------------------------------------
     def _ema(self, prev, value, n):
@@ -128,13 +143,17 @@ class Bot:
         """Fold this batch's fills into the sleeves that ordered them."""
         for fill in batch.get("fills", []):
             if fill.get("status") != "filled":
-                self.inflight.pop(fill.get("client_id", ""), None)
+                leg = self.inflight.pop(fill.get("client_id", ""), None)
+                if leg is not None and leg[1] == "buy":
+                    self.pending_buy = 0
                 continue
             cid = fill.get("client_id", "")
             leg = self.inflight.pop(cid, None)
             if leg is None:
                 continue  # not ours (e.g. the harness's _flatten_ closes)
             sleeve, side = leg
+            if side == "buy":
+                self.pending_buy = 0
             qty = int(fill.get("qty", "0"))
             price = int(fill.get("price", "0"))
             if side == "buy":
@@ -249,11 +268,15 @@ class Bot:
             window = self.closes[-DIP_LOOKBACK:]
             high = max(window)
             if close * 10000 <= high * (10000 - DIP_BPS):
-                amount = state.cash * CORE_PCT // 100
+                # Size from cash not already committed to a buy whose fill
+                # report has not arrived yet (defensive: the protocol
+                # reports fills on the next batch, so this is normally 0).
+                amount = (state.cash - self.pending_buy) * CORE_PCT // 100
                 if amount >= MIN_NOTIONAL:
                     self.core_latched = True
                     cid = self._cid("core")
                     self.inflight[cid] = ("core", "buy")
+                    self.pending_buy = amount
                     return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                              "notional_quote_units": amount,
                              "max_slippage_bps": SLIPPAGE_CORE_BPS}]
@@ -269,6 +292,7 @@ class Bot:
             if a_ok:
                 cid = self._cid("a")
                 self.inflight[cid] = ("a", "buy")
+                self.pending_buy = min(SCALP_NOTIONAL, state.cash)
                 return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                          "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
                          "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
@@ -277,6 +301,7 @@ class Bot:
             if b_ok:
                 cid = self._cid("b")
                 self.inflight[cid] = ("b", "buy")
+                self.pending_buy = min(SCALP_NOTIONAL, state.cash)
                 return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                          "notional_quote_units": min(SCALP_NOTIONAL, state.cash),
                          "max_slippage_bps": SLIPPAGE_SCALP_BPS}]
